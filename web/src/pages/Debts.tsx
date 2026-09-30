@@ -53,25 +53,47 @@ export default function Debts() {
     }
   };
 
-  // Money freed by trimming categories
+  // Where debt payments are counted from — exactly one source, never both:
+  //  "budget"   → your Debt Payments budget/spending (already inside the totals)
+  //  "minimums" → the minimum payments on the debts you've entered below; the
+  //               Debt Payments category is swapped out so it isn't counted twice.
+  const [debtSource, setDebtSourceState] = useState<"budget" | "minimums">(() =>
+    localStorage.getItem("finapp-debt-source") === "budget" ? "budget" : "minimums"
+  );
+  const setDebtSource = (v: "budget" | "minimums") => {
+    localStorage.setItem("finapp-debt-source", v);
+    setDebtSourceState(v);
+  };
+  const useMinimums = debtSource === "minimums";
+  const debtCatIds = useMemo(() => new Set(plan?.debt_category_ids ?? []), [plan]);
+
+  // Money freed by trimming categories (the debt category can't be "cut" when
+  // it's been swapped for your real minimums).
   const cutSavingsCents = useMemo(
     () =>
-      shownCuts.reduce((s, c) => s + Math.round((basisCents(c) * (cuts.get(c.category_id) ?? 0)) / 100), 0),
+      shownCuts.reduce(
+        (s, c) =>
+          useMinimums && debtCatIds.has(c.category_id)
+            ? s
+            : s + Math.round((basisCents(c) * (cuts.get(c.category_id) ?? 0)) / 100),
+        0
+      ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cuts, cutBasis, shownCuts]
+    [cuts, cutBasis, shownCuts, useMinimums, debtCatIds]
   );
   const extraIncomeCents = Math.max(0, Math.round(Number(extraIncome || 0) * 100));
+
+  const minPaymentsCents = plan?.min_payments_cents ?? 0;
+  const debtCatCents = budgetMode ? (plan?.debt_budget_cents ?? 0) : (plan?.debt_avg_cents ?? 0);
 
   /**
    * Money genuinely available for extra debt payments each month:
    * leftover (income − spending/budgets, may be negative) + what-if income +
-   * category cuts. If leftover is negative, cuts/income first close that gap;
-   * only the remainder goes to debt. Never below zero.
+   * category cuts, with debt payments counted from the chosen source. If the
+   * result is negative, cuts/income first close that gap. Never below zero.
    */
-  // Minimum payments on your debts are already owed each month, so they come out
-  // before anything "extra" can go toward paying debt down faster.
-  const minPaymentsCents = plan?.min_payments_cents ?? 0;
-  const availableCents = leftoverCents + extraIncomeCents + cutSavingsCents - minPaymentsCents;
+  const availableCents =
+    leftoverCents + extraIncomeCents + cutSavingsCents + (useMinimums ? debtCatCents - minPaymentsCents : 0);
   const totalExtraCents = Math.max(0, availableCents);
 
   // Baseline: minimum payments only — the "do nothing different" yardstick
@@ -163,6 +185,9 @@ export default function Debts() {
             cutSavingsCents={cutSavingsCents}
             extraIncomeCents={extraIncomeCents}
             minPaymentsCents={minPaymentsCents}
+            debtCatCents={debtCatCents}
+            debtSource={debtSource}
+            setDebtSource={setDebtSource}
             totalExtraCents={totalExtraCents}
             simBusy={simBusy}
           />
@@ -295,6 +320,9 @@ function PlanCard({
   cutSavingsCents,
   extraIncomeCents,
   minPaymentsCents,
+  debtCatCents,
+  debtSource,
+  setDebtSource,
   totalExtraCents,
   simBusy
 }: {
@@ -313,6 +341,9 @@ function PlanCard({
   cutSavingsCents: number;
   extraIncomeCents: number;
   minPaymentsCents: number;
+  debtCatCents: number;
+  debtSource: "budget" | "minimums";
+  setDebtSource: (v: "budget" | "minimums") => void;
   totalExtraCents: number;
   simBusy: boolean;
 }) {
@@ -472,10 +503,34 @@ function PlanCard({
 
         {/* Breakdown → total */}
         <div className="mt-3 space-y-1 rounded-xl bg-accent/10 px-3 py-2.5 text-sm">
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-ink2">Count debt payments from</span>
+            <div className="flex gap-1 rounded-lg bg-surface2 p-0.5 text-xs">
+              <button
+                className={`rounded-md px-2 py-0.5 ${debtSource === "budget" ? "bg-accent text-accent-fg" : "text-ink2"}`}
+                onClick={() => setDebtSource("budget")}
+                title="Use your Debt Payments budget category"
+              >
+                {budgetMode ? "Budgeted" : "Actual"} {money(debtCatCents)}
+              </button>
+              <button
+                className={`rounded-md px-2 py-0.5 ${debtSource === "minimums" ? "bg-accent text-accent-fg" : "text-ink2"}`}
+                onClick={() => setDebtSource("minimums")}
+                title="Use the minimum payments from the debts you entered"
+              >
+                Your debts' minimums {money(minPaymentsCents)}
+              </button>
+            </div>
+          </div>
           <Row label={budgetMode ? "Leftover after budgets" : "Current leftover"} cents={leftoverCents} tone={deficit ? "bad" : undefined} />
           {cutSavingsCents > 0 && <Row label="Freed by cuts" cents={cutSavingsCents} sign />}
           {extraIncomeCents > 0 && <Row label="Extra income" cents={extraIncomeCents} sign />}
-          {minPaymentsCents > 0 && <Row label="Minimum debt payments (already owed)" cents={-minPaymentsCents} tone="bad" />}
+          {debtSource === "minimums" && debtCatCents > 0 && (
+            <Row label={`Swap out Debt Payments ${budgetMode ? "budget" : "spending"}`} cents={debtCatCents} sign />
+          )}
+          {debtSource === "minimums" && minPaymentsCents > 0 && (
+            <Row label="Minimum debt payments (from your debts)" cents={-minPaymentsCents} tone="bad" />
+          )}
           <div className="mt-1 flex items-center justify-between border-t border-accent/20 pt-1.5 font-medium text-ink">
             <span>Total extra toward debt</span>
             <span className="tnum font-display text-lg font-semibold text-accent">{money(totalExtraCents)}/mo</span>

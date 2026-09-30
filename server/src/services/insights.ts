@@ -386,6 +386,11 @@ export interface PayoffAssessment {
   min_payments_cents: number;
   cut_candidates: CutCandidate[];
   recurring_wants_cents: number; // detected non-ignored subscriptions per month
+  // The "Debt Payments"-style budget category, so the planner can count debt
+  // payments from EITHER that category OR the debts' minimums — never both.
+  debt_category_ids: number[];
+  debt_budget_cents: number; // monthly budget on debt categories
+  debt_avg_cents: number; // average actual monthly spend on debt categories
 }
 
 /**
@@ -404,6 +409,22 @@ export function payoffAssessment(hid: number): PayoffAssessment {
   ).total;
   // A saved paycheck take-home (Income page) overrides transaction-derived income.
   const netMonthly = householdNetMonthly(hid);
+  const minPayments = (
+    db.prepare("SELECT COALESCE(SUM(min_payment_cents), 0) AS total FROM debts WHERE balance_cents > 0 AND household_id = ?").get(hid) as {
+      total: number;
+    }
+  ).total;
+  // Debt-payment budget categories (default "Debt Payments"; any expense category named like "debt").
+  const debtCatIds = (
+    db
+      .prepare("SELECT id FROM categories WHERE household_id = ? AND kind = 'expense' AND lower(name) LIKE '%debt%'")
+      .all(hid) as Array<{ id: number }>
+  ).map((r) => r.id);
+  const debtBudget = debtCatIds.length
+    ? (db
+        .prepare(`SELECT COALESCE(SUM(monthly_cents), 0) AS total FROM budgets WHERE category_id IN (${debtCatIds.join(",")})`)
+        .get() as { total: number }).total
+    : 0;
   const empty: PayoffAssessment = {
     data_ok: netMonthly != null,
     months_sampled: 0,
@@ -411,9 +432,12 @@ export function payoffAssessment(hid: number): PayoffAssessment {
     avg_spending_cents: 0,
     leftover_cents: netMonthly ?? 0,
     total_budget_cents: totalBudget,
-    min_payments_cents: 0,
+    min_payments_cents: minPayments,
     cut_candidates: [],
-    recurring_wants_cents: 0
+    recurring_wants_cents: 0,
+    debt_category_ids: debtCatIds,
+    debt_budget_cents: debtBudget,
+    debt_avg_cents: 0
   };
   if (covered.length === 0) return empty;
 
@@ -433,11 +457,18 @@ export function payoffAssessment(hid: number): PayoffAssessment {
   const income = netMonthly ?? Math.round((totals.income ?? 0) / n);
   const spending = Math.round((totals.spending ?? 0) / n);
 
-  const minPayments = (
-    db.prepare("SELECT COALESCE(SUM(min_payment_cents), 0) AS total FROM debts WHERE balance_cents > 0 AND household_id = ?").get(hid) as {
-      total: number;
-    }
-  ).total;
+  const debtAvg = debtCatIds.length
+    ? Math.round(
+        ((db
+          .prepare(
+            `SELECT COALESCE(SUM(-t.amount_cents), 0) AS total FROM transactions t
+             WHERE t.amount_cents < 0 AND t.category_id IN (${debtCatIds.join(",")})
+               AND substr(t.date, 1, 7) IN (${covered.map(() => "?").join(",")})
+               AND ${accountFilter("t", hid)}`
+          )
+          .get(...covered) as { total: number }).total) / n
+      )
+    : 0;
 
   // Every meaningful expense category is a place you *could* cut — including
   // essentials like rent (moving is drastic, but it's the user's call). Biggest
@@ -481,7 +512,10 @@ export function payoffAssessment(hid: number): PayoffAssessment {
     total_budget_cents: totalBudget,
     min_payments_cents: minPayments,
     cut_candidates: cuts,
-    recurring_wants_cents: Math.round(recurringWants)
+    recurring_wants_cents: Math.round(recurringWants),
+    debt_category_ids: debtCatIds,
+    debt_budget_cents: debtBudget,
+    debt_avg_cents: debtAvg
   };
 }
 

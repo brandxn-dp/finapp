@@ -171,6 +171,9 @@ export interface PayoffPlan {
   min_payments_cents: number;
   cut_candidates: CutCandidate[];
   recurring_wants_cents: number;
+  debt_category_ids: number[];
+  debt_budget_cents: number;
+  debt_avg_cents: number;
 }
 
 export interface BudgetSuggestion {

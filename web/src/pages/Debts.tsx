@@ -188,6 +188,7 @@ export default function Debts() {
             debtCatCents={debtCatCents}
             debtSource={debtSource}
             setDebtSource={setDebtSource}
+            availableCents={availableCents}
             totalExtraCents={totalExtraCents}
             simBusy={simBusy}
           />
@@ -323,6 +324,7 @@ function PlanCard({
   debtCatCents,
   debtSource,
   setDebtSource,
+  availableCents,
   totalExtraCents,
   simBusy
 }: {
@@ -344,6 +346,7 @@ function PlanCard({
   debtCatCents: number;
   debtSource: "budget" | "minimums";
   setDebtSource: (v: "budget" | "minimums") => void;
+  availableCents: number;
   totalExtraCents: number;
   simBusy: boolean;
 }) {
@@ -532,13 +535,15 @@ function PlanCard({
             <Row label="Minimum debt payments (from your debts)" cents={-minPaymentsCents} tone="bad" />
           )}
           <div className="mt-1 flex items-center justify-between border-t border-accent/20 pt-1.5 font-medium text-ink">
-            <span>Total extra toward debt</span>
-            <span className="tnum font-display text-lg font-semibold text-accent">{money(totalExtraCents)}/mo</span>
+            <span>{availableCents < 0 ? "Still short each month" : "Total extra toward debt"}</span>
+            <span className={`tnum font-display text-lg font-semibold ${availableCents < 0 ? "text-bad" : "text-accent"}`}>
+              {money(availableCents)}/mo
+            </span>
           </div>
-          {deficit && totalExtraCents === 0 && (
+          {availableCents < 0 && (
             <p className="text-[11px] text-bad">
-              Cuts/income don't yet cover your {money(-leftoverCents)}/mo shortfall — nothing extra reaches debt
-              until they do.
+              Cut or earn {money(-availableCents)}/mo more to break even — anything beyond that goes to paying debt
+              down faster.
             </p>
           )}
         </div>

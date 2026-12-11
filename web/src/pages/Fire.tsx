@@ -15,6 +15,7 @@ import {
 } from "recharts";
 import { useApi } from "../lib/api";
 import type { FireStats } from "../lib/api";
+import { retirementContributionsAnnualCents, type IncomeProfile } from "../lib/tax";
 import { moneyCompact, moneyWhole } from "../lib/format";
 import { useChartColors } from "../lib/theme";
 import { Card, Icon, Input, Markdown, PageHeader, Spinner } from "../components/ui";
@@ -118,13 +119,28 @@ export default function Fire() {
       return next;
     });
 
+  // Values already known elsewhere in the app, reused here instead of retyped:
+  //  - income: your Income-page take-home (or categorized deposits)
+  //  - spending: what you actually spend, or your Budget total
+  //  - retirement contributions: pre-tax 401(k)-style deductions from the Income
+  //    page — they never reach take-home, but they ARE savings.
+  const { data: incomeData } = useApi<{ profile: IncomeProfile | null }>("/api/income");
+  const retirementAnnual = incomeData?.profile ? retirementContributionsAnnualCents(incomeData.profile) : 0;
+  const [spendSource, setSpendSourceState] = useState<"actual" | "budget">(
+    () => (localStorage.getItem("finapp-fire-spend") === "budget" ? "budget" : "actual")
+  );
+  const setSpendSource = (v: "actual" | "budget") => {
+    localStorage.setItem("finapp-fire-spend", v);
+    setSpendSourceState(v);
+  };
+
   const defaults = useMemo(() => {
     const inc = (data?.avg_income_cents ?? 0) * 12;
-    const exp = (data?.avg_spending_cents ?? 0) * 12;
+    const exp = (spendSource === "budget" ? (data?.total_budget_cents ?? 0) : (data?.avg_spending_cents ?? 0)) * 12;
     const b = data?.balances;
     const nest = b ? b.savings + b.investment + b.retirement + b.cash : 0;
     return { inc, exp, nest };
-  }, [data]);
+  }, [data, spendSource]);
   // Persist the money overrides too, so edits survive leaving and returning.
   const [ov, setOvState] = useState<{ inc?: number; exp?: number; nest?: number }>(() => {
     try {
@@ -148,10 +164,12 @@ export default function Fire() {
 
   const m = useMemo(() => {
     const fireNumber = wr > 0 ? Math.round(expensesCents / wr) : 0;
-    const baseSavings = Math.max(0, incomeCents - expensesCents);
+    // Saved each year = what's left of take-home + retirement contributions taken pre-tax.
+    const baseSavings = Math.max(0, incomeCents - expensesCents) + retirementAnnual;
     const extraAnnual = knobs.extraMonthly * 100 * 12;
     const contribution = baseSavings + extraAnnual;
-    const savingsRate = incomeCents > 0 ? baseSavings / incomeCents : 0;
+    const grossForRate = incomeCents + retirementAnnual;
+    const savingsRate = grossForRate > 0 ? Math.min(1, baseSavings / grossForRate) : 0;
     const progress = fireNumber > 0 ? Math.min(1, investedCents / fireNumber) : 0;
 
     const horizon = Math.max(95, knobs.retireAge + 30);
@@ -193,7 +211,7 @@ export default function Fire() {
       flavors,
       horizon
     };
-  }, [expensesCents, incomeCents, investedCents, r, wr, knobs]);
+  }, [expensesCents, incomeCents, investedCents, r, wr, knobs, retirementAnnual]);
 
   const fiAge = m.proj.fiAge;
   const baseFiAge = Number.isFinite(m.baseYears) ? knobs.currentAge + Math.ceil(m.baseYears) : null;
@@ -229,7 +247,22 @@ export default function Fire() {
       )}
 
       {/* 1. Budget vs income — the foundation */}
-      <Card title="Step 1 · Your money each year">
+      <Card
+        title="Step 1 · Your money each year"
+        action={
+          <div className="flex gap-0.5 rounded-lg bg-surface2 p-0.5 text-xs" title="Which spending number to plan with">
+            {(["actual", "budget"] as const).map((v) => (
+              <button
+                key={v}
+                onClick={() => setSpendSource(v)}
+                className={`rounded-md px-2 py-1 ${spendSource === v ? "bg-accent font-medium text-accent-fg" : "text-ink2 hover:bg-surface"}`}
+              >
+                {v === "actual" ? "Actual spending" : "My budget"}
+              </button>
+            ))}
+          </div>
+        }
+      >
         <p className="mb-3 text-sm text-ink2">
           Everything starts here: what you earn, what you spend, and what's left to save. The bigger the green slice,
           the sooner you're free.
@@ -243,9 +276,22 @@ export default function Fire() {
           </div>
         </div>
         <div className="mt-3 grid grid-cols-3 gap-3 text-center">
-          <Fact label="You earn" value={moneyWhole(incomeCents)} sub="per year" />
-          <Fact label="You spend" value={moneyWhole(expensesCents)} sub={`${perMo(expensesCents)}/mo`} />
-          <Fact label="You can save" value={moneyWhole(m.baseSavings)} sub={`${perMo(m.baseSavings)}/mo`} accent />
+          <Fact
+            label="You take home"
+            value={moneyWhole(incomeCents)}
+            sub={data?.income_source === "take-home" ? "from your Income page" : "from categorized deposits"}
+          />
+          <Fact
+            label="You spend"
+            value={moneyWhole(expensesCents)}
+            sub={`${perMo(expensesCents)}/mo · ${spendSource === "budget" ? "your budget" : "actual"}`}
+          />
+          <Fact
+            label="You can save"
+            value={moneyWhole(m.baseSavings)}
+            sub={retirementAnnual > 0 ? `incl. ${moneyWhole(retirementAnnual)} 401(k)` : `${perMo(m.baseSavings)}/mo`}
+            accent
+          />
         </div>
       </Card>
 
@@ -255,7 +301,7 @@ export default function Fire() {
           <div>
             <div className="tnum font-display text-[38px] font-bold leading-none text-ink">{moneyWhole(m.fireNumber)}</div>
             <p className="mt-2 text-sm text-ink2">
-              That's <strong>25×</strong> your yearly spending ({moneyWhole(expensesCents)} ÷ {knobs.withdrawalPct}%).
+              That's <strong>{Math.round((100 / (knobs.withdrawalPct || 4)) * 10) / 10}×</strong> your yearly spending ({moneyWhole(expensesCents)} ÷ {knobs.withdrawalPct}%).
               Once your investments reach it, they can pay your bills forever without you working — that's “financially
               independent.”
             </p>

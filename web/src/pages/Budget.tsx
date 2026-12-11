@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { api, useApi } from "../lib/api";
-import type { BudgetItem, BudgetRow, BudgetSuggestion, Category, CategorySpend } from "../lib/api";
+import type { BudgetItem, BudgetRow, BudgetSuggestion, Category, CategorySpend, Debt } from "../lib/api";
 import { currentMonth, money, monthNameLong } from "../lib/format";
 import { useChartColors } from "../lib/theme";
 import { Button, Card, Empty, Icon, Input, Modal, PageHeader, Select, Spinner, useToast } from "../components/ui";
@@ -17,6 +17,9 @@ export default function Budget() {
     "/api/insights/budget-suggestions"
   );
   const { data: income } = useApi<{ net_monthly_cents: number; gross_monthly_cents: number }>("/api/income");
+  // Your debts' minimum payments — the Debt Payments budget can copy this instead of retyping it.
+  const { data: debts } = useApi<Debt[]>("/api/debts");
+  const debtMinimums = (debts ?? []).filter((d) => d.balance_cents > 0).reduce((s, d) => s + d.min_payment_cents, 0);
   const [modal, setModal] = useState<"add" | BudgetRow | null>(null);
   const { toast } = useToast();
 
@@ -103,6 +106,8 @@ export default function Budget() {
                 onRemove={() => removeBudget(b.category_id)}
                 onEdit={() => setModal(b)}
                 onChanged={refreshAll}
+                matchCents={/debt/i.test(b.name) && debtMinimums > 0 ? debtMinimums : undefined}
+                onMatch={() => save(b.category_id, debtMinimums)}
               />
             ))}
           </ul>
@@ -257,13 +262,18 @@ function BudgetLine({
   spent,
   onRemove,
   onEdit,
-  onChanged
+  onChanged,
+  matchCents,
+  onMatch
 }: {
   row: BudgetRow;
   spent: number;
   onRemove: () => void;
   onEdit: () => void;
   onChanged: () => void;
+  /** A value already known elsewhere (e.g. your debts' minimum payments) this budget can copy. */
+  matchCents?: number;
+  onMatch?: () => void;
 }) {
   const c = useChartColors();
   const { toast } = useToast();
@@ -343,6 +353,11 @@ function BudgetLine({
           style={{ width: `${pct}%`, background: over ? "var(--bad)" : c.bar }}
         />
       </div>
+      {matchCents !== undefined && matchCents !== row.monthly_cents && !hasItems && (
+        <button className="mt-1 text-xs text-accent hover:underline" onClick={onMatch}>
+          Match your debts' minimum payments ({money(matchCents)}/mo)
+        </button>
+      )}
 
       {open && (hasItems || adding) && (
         <div className="mt-2 space-y-1.5 border-l-2 border-line pl-3">

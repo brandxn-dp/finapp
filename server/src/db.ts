@@ -381,6 +381,24 @@ widenPayeeKey(
   }
 }
 
+// Debts can be linked to the credit/loan account they track, so the balance
+// follows the account instead of being typed twice. On first run, link any
+// existing debt whose name matches a credit/loan account in the same household.
+{
+  const cols = new Set(
+    (db.prepare("PRAGMA table_info(debts)").all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!cols.has("account_id")) {
+    db.exec("ALTER TABLE debts ADD COLUMN account_id INTEGER");
+    db.exec(`UPDATE debts SET account_id = (
+               SELECT a.id FROM accounts a
+               WHERE a.household_id IS debts.household_id AND lower(a.name) = lower(debts.name)
+                 AND a.type IN ('credit', 'loan')
+               LIMIT 1)
+             WHERE account_id IS NULL`);
+  }
+}
+
 /** Seed the default category set into a household (used when a new one is created). */
 export function seedDefaultCategories(householdId: number): void {
   const ins = db.prepare(

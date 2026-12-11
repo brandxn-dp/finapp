@@ -219,6 +219,8 @@ export interface FireStats {
     other: number;
   };
   net_worth_cents: number;
+  total_budget_cents: number;
+  income_source: "take-home" | "transactions";
 }
 
 export interface Debt {
@@ -227,6 +229,10 @@ export interface Debt {
   balance_cents: number;
   apr: number;
   min_payment_cents: number;
+  /** Set when the balance follows a credit/loan account automatically. */
+  account_id: number | null;
+  account_name: string | null;
+  linked: boolean;
 }
 
 export interface PayoffResult {

@@ -1,3 +1,5 @@
+import { db } from "../db.js";
+
 export interface DebtInput {
   id: number;
   name: string;
@@ -116,4 +118,62 @@ export function simulatePayoff(
     payoff_order: payoffOrder,
     timeline
   };
+}
+
+export interface HouseholdDebt extends DebtInput {
+  account_id: number | null;
+  /** True when the balance is read live from a linked credit/loan account. */
+  linked: boolean;
+  account_name: string | null;
+  created_at: string;
+}
+
+/**
+ * The one place debts are read. A debt linked to an account takes its balance
+ * from that account (so a bank sync or a balance edit updates the debt too);
+ * otherwise the balance typed on the debt is used. Highest APR first.
+ */
+export function householdDebts(hid: number): HouseholdDebt[] {
+  const rows = db
+    .prepare(
+      `SELECT d.id, d.name, d.balance_cents, d.apr, d.min_payment_cents, d.account_id, d.created_at,
+              a.balance_cents AS account_balance, a.name AS account_name
+       FROM debts d
+       LEFT JOIN accounts a ON a.id = d.account_id AND a.household_id = d.household_id
+       WHERE d.household_id = ?
+       ORDER BY d.apr DESC, d.id`
+    )
+    .all(hid) as Array<{
+    id: number;
+    name: string;
+    balance_cents: number;
+    apr: number;
+    min_payment_cents: number;
+    account_id: number | null;
+    created_at: string;
+    account_balance: number | null;
+    account_name: string | null;
+  }>;
+  return rows.map((r) => {
+    const linked = r.account_balance !== null;
+    return {
+      id: r.id,
+      name: r.name,
+      apr: r.apr,
+      min_payment_cents: r.min_payment_cents,
+      created_at: r.created_at,
+      account_id: linked ? r.account_id : null,
+      account_name: linked ? r.account_name : null,
+      linked,
+      // Owed balances are stored negative on bank accounts; a debt is always positive.
+      balance_cents: linked ? Math.abs(r.account_balance as number) : r.balance_cents
+    };
+  });
+}
+
+/** Sum of minimum payments on debts that still have a balance. */
+export function minimumPaymentsTotal(hid: number): number {
+  return householdDebts(hid)
+    .filter((d) => d.balance_cents > 0)
+    .reduce((s, d) => s + d.min_payment_cents, 0);
 }

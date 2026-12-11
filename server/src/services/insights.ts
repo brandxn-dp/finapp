@@ -1,6 +1,7 @@
 import { db, getHouseholdSetting } from "../db.js";
 import { median } from "../util.js";
 import { householdNetMonthly } from "../routes/income.js";
+import { minimumPaymentsTotal } from "./debts.js";
 
 /**
  * Account types whose transactions count toward spending/income.
@@ -346,7 +347,8 @@ export function fiftyThirtyTwenty(monthCount = 3, hid = 0): FiftyThirtyTwenty | 
     }
   }
   const n = months.length;
-  income = Math.round(income / n);
+  // Same income everywhere: a saved take-home (Income page) wins over deposits.
+  income = householdNetMonthly(hid) ?? Math.round(income / n);
   needs = Math.round(needs / n);
   wants = Math.round(wants / n);
   savings = Math.round(savings / n);
@@ -393,6 +395,71 @@ export interface PayoffAssessment {
   debt_avg_cents: number; // average actual monthly spend on debt categories
 }
 
+/** Monthly total of your expense-category budgets (what "Budgeted" means everywhere). */
+export function expenseBudgetTotal(hid: number): number {
+  return (
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(b.monthly_cents), 0) AS total FROM budgets b
+         JOIN categories c ON c.id = b.category_id
+         WHERE c.household_id = ? AND c.kind = 'expense'`
+      )
+      .get(hid) as { total: number }
+  ).total;
+}
+
+/** A recurring bill's cost per month, whatever its cadence. */
+export function recurringPerMonth(r: Pick<RecurringItem, "cadence" | "avg_cents">): number {
+  switch (r.cadence) {
+    case "weekly":
+      return (r.avg_cents * 52) / 12;
+    case "biweekly":
+      return (r.avg_cents * 26) / 12;
+    case "monthly":
+      return r.avg_cents;
+    case "quarterly":
+      return r.avg_cents / 3;
+    default:
+      return r.avg_cents / 12;
+  }
+}
+
+/** Monthly cost of every detected bill you haven't marked "not a bill". */
+export function recurringMonthlyTotal(items: RecurringItem[]): number {
+  return Math.round(items.filter((r) => !r.ignored).reduce((s, r) => s + recurringPerMonth(r), 0));
+}
+
+/**
+ * Every place the debt planner lets you trim: each of this household's expense
+ * categories that either has a budget or saw at least $10/mo of real spending
+ * in the covered months. Budgeted categories are always included, even with no
+ * spending yet, so the list adds up to the "Budgeted" total. Biggest first.
+ */
+function cutCandidates(hid: number, covered: string[]): CutCandidate[] {
+  const n = Math.max(covered.length, 1);
+  const monthFilter = covered.length
+    ? `AND substr(t.date, 1, 7) IN (${covered.map(() => "?").join(",")})`
+    : "AND 0";
+  return db
+    .prepare(
+      `SELECT c.id AS category_id, c.name, c.icon, c.grp,
+              CAST(COALESCE(s.total, 0) / ${n}.0 AS INTEGER) AS avg_monthly_cents,
+              COALESCE(b.monthly_cents, 0) AS budget_cents
+       FROM categories c
+       LEFT JOIN budgets b ON b.category_id = c.id
+       LEFT JOIN (
+         SELECT t.category_id, SUM(-t.amount_cents) AS total
+         FROM transactions t
+         WHERE t.amount_cents < 0 ${monthFilter} AND ${accountFilter("t", hid)}
+         GROUP BY t.category_id
+       ) s ON s.category_id = c.id
+       WHERE c.household_id = ? AND c.kind = 'expense'
+         AND (b.category_id IS NOT NULL OR COALESCE(s.total, 0) / ${n}.0 >= 1000)
+       ORDER BY MAX(COALESCE(b.monthly_cents, 0), COALESCE(s.total, 0) / ${n}.0) DESC, c.name`
+    )
+    .all(...covered, hid) as CutCandidate[];
+}
+
 /**
  * The financial picture behind the debt planner: how much genuinely uncommitted
  * money exists each month, and which discretionary categories are the realistic
@@ -402,18 +469,12 @@ export interface PayoffAssessment {
 export function payoffAssessment(hid: number): PayoffAssessment {
   const window = recentMonths(6, true);
   const covered = coveredMonths(window, hid).slice(0, 3); // up to the 3 most recent months with data
-  const totalBudget = (
-    db.prepare("SELECT COALESCE(SUM(monthly_cents), 0) AS total FROM budgets WHERE household_id = ?").get(hid) as {
-      total: number;
-    }
-  ).total;
+  // Budgets on this household's expense categories — the same set the cut list
+  // shows, so the list always adds up to this total.
+  const totalBudget = expenseBudgetTotal(hid);
   // A saved paycheck take-home (Income page) overrides transaction-derived income.
   const netMonthly = householdNetMonthly(hid);
-  const minPayments = (
-    db.prepare("SELECT COALESCE(SUM(min_payment_cents), 0) AS total FROM debts WHERE balance_cents > 0 AND household_id = ?").get(hid) as {
-      total: number;
-    }
-  ).total;
+  const minPayments = minimumPaymentsTotal(hid);
   // Debt-payment budget categories (default "Debt Payments"; any expense category named like "debt").
   const debtCatIds = (
     db
@@ -433,7 +494,7 @@ export function payoffAssessment(hid: number): PayoffAssessment {
     leftover_cents: netMonthly ?? 0,
     total_budget_cents: totalBudget,
     min_payments_cents: minPayments,
-    cut_candidates: [],
+    cut_candidates: cutCandidates(hid, []),
     recurring_wants_cents: 0,
     debt_category_ids: debtCatIds,
     debt_budget_cents: debtBudget,
@@ -470,38 +531,9 @@ export function payoffAssessment(hid: number): PayoffAssessment {
       )
     : 0;
 
-  // Every meaningful expense category is a place you *could* cut — including
-  // essentials like rent (moving is drastic, but it's the user's call). Biggest
-  // first. Each carries both its realistic average spend and its budget, so the
-  // planner can trim against either basis.
-  const cuts = db
-    .prepare(
-      `SELECT t.category_id, c.name, c.icon, c.grp,
-              CAST(SUM(-t.amount_cents) / ${n}.0 AS INTEGER) AS avg_monthly_cents,
-              COALESCE((SELECT monthly_cents FROM budgets b WHERE b.category_id = t.category_id), 0) AS budget_cents
-       FROM transactions t
-       JOIN categories c ON c.id = t.category_id
-       WHERE t.amount_cents < 0 AND c.kind = 'expense'
-         AND substr(t.date, 1, 7) IN (${covered.map(() => "?").join(",")})
-         AND ${accountFilter("t", hid)}
-       GROUP BY t.category_id
-       HAVING avg_monthly_cents >= 1000
-       ORDER BY avg_monthly_cents DESC
-       LIMIT 12`
-    )
-    .all(...covered) as CutCandidate[];
+  const cuts = cutCandidates(hid, covered);
 
-  const recurringWants = detectRecurring(hid)
-    .filter((r) => !r.ignored)
-    .reduce((sum, r) => {
-      const perMonth =
-        r.cadence === "weekly" ? r.avg_cents * 4.33 :
-        r.cadence === "biweekly" ? r.avg_cents * 2.17 :
-        r.cadence === "monthly" ? r.avg_cents :
-        r.cadence === "quarterly" ? r.avg_cents / 3 :
-        r.avg_cents / 12;
-      return sum + perMonth;
-    }, 0);
+  const recurringWants = recurringMonthlyTotal(detectRecurring(hid));
 
   return {
     data_ok: income > 0 || spending > 0,
@@ -512,7 +544,7 @@ export function payoffAssessment(hid: number): PayoffAssessment {
     total_budget_cents: totalBudget,
     min_payments_cents: minPayments,
     cut_candidates: cuts,
-    recurring_wants_cents: Math.round(recurringWants),
+    recurring_wants_cents: recurringWants,
     debt_category_ids: debtCatIds,
     debt_budget_cents: debtBudget,
     debt_avg_cents: debtAvg
@@ -574,6 +606,10 @@ export interface FireStats {
     other: number;
   };
   net_worth_cents: number;
+  /** Monthly total of your expense budgets — an alternative to actual spending. */
+  total_budget_cents: number;
+  /** Where avg_income_cents came from: your Income page take-home, or categorized deposits. */
+  income_source: "take-home" | "transactions";
 }
 
 /**
@@ -608,6 +644,7 @@ export function fireStats(hid: number): FireStats {
   // A saved paycheck take-home (Income page) overrides transaction-derived income.
   const netMonthly = householdNetMonthly(hid);
   if (netMonthly != null) avgIncome = netMonthly;
+  const totalBudget = expenseBudgetTotal(hid);
 
   const balances = { checking: 0, savings: 0, cash: 0, investment: 0, retirement: 0, credit: 0, loan: 0, other: 0 };
   const rows = db
@@ -623,11 +660,13 @@ export function fireStats(hid: number): FireStats {
   }
 
   return {
-    data_ok: avgIncome > 0 || avgSpending > 0,
+    data_ok: avgIncome > 0 || avgSpending > 0 || totalBudget > 0,
     months_sampled: n,
     avg_income_cents: avgIncome,
     avg_spending_cents: avgSpending,
     balances,
-    net_worth_cents: netWorth
+    net_worth_cents: netWorth,
+    total_budget_cents: totalBudget,
+    income_source: netMonthly != null ? "take-home" : "transactions"
   };
 }

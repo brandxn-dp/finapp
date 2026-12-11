@@ -9,20 +9,50 @@ import {
   YAxis
 } from "recharts";
 import { api, useApi } from "../lib/api";
-import type { Debt, PayoffPlan, PayoffResult, Simulation } from "../lib/api";
+import type { Account, Debt, PayoffPlan, PayoffResult, Simulation } from "../lib/api";
 import { money, moneyCompact, monthName } from "../lib/format";
 import { useChartColors } from "../lib/theme";
 import { Button, Card, Empty, Icon, Input, Modal, PageHeader, Spinner, useToast } from "../components/ui";
 import { ChartTooltip, LegendRow } from "../components/charts";
+import { computeDebtPlan } from "../lib/debtPlan";
 
 export default function Debts() {
   const { data: debts, refetch } = useApi<Debt[]>("/api/debts");
   const { data: plan, refetch: refetchPlan } = useApi<PayoffPlan>("/api/debts/plan");
-  const [extraIncome, setExtraIncome] = useState("");
+  // Planner choices are remembered, so leaving the tab doesn't reset them.
+  const saved = useMemo(() => {
+    try {
+      return JSON.parse(localStorage.getItem("finapp-debt-plan") || "{}") as {
+        extraIncome?: string;
+        cuts?: Record<number, number>;
+        basis?: "realistic" | "budget";
+        debtSource?: "budget" | "minimums";
+      };
+    } catch {
+      return {};
+    }
+  }, []);
+  const [extraIncome, setExtraIncome] = useState(saved.extraIncome ?? "");
   /** category_id -> cut percentage (0–100) of that category's basis amount */
-  const [cuts, setCuts] = useState<Map<number, number>>(new Map());
+  const [cuts, setCuts] = useState<Map<number, number>>(
+    () => new Map(Object.entries(saved.cuts ?? {}).map(([k, v]) => [Number(k), v]))
+  );
   /** Which number the cut % applies to: realistic (actual avg spend) or the budget. */
-  const [cutBasis, setCutBasis] = useState<"realistic" | "budget">("realistic");
+  const [cutBasis, setCutBasis] = useState<"realistic" | "budget">(saved.basis ?? "realistic");
+  // Where debt payments are counted from — exactly one source, never both:
+  //  "budget"   → your Debt Payments budget/spending (already inside the totals)
+  //  "minimums" → the minimum payments on the debts you've entered below; the
+  //               Debt Payments category is swapped out so it isn't counted twice.
+  const [debtSource, setDebtSource] = useState<"budget" | "minimums">(
+    saved.debtSource ?? (localStorage.getItem("finapp-debt-source") === "budget" ? "budget" : "minimums")
+  );
+  useEffect(() => {
+    localStorage.setItem(
+      "finapp-debt-plan",
+      JSON.stringify({ extraIncome, cuts: Object.fromEntries(cuts), basis: cutBasis, debtSource })
+    );
+  }, [extraIncome, cuts, cutBasis, debtSource]);
+
   const [sim, setSim] = useState<Simulation | null>(null);
   const [baseline, setBaseline] = useState<Simulation | null>(null);
   const [simBusy, setSimBusy] = useState(false);
@@ -33,14 +63,7 @@ export default function Debts() {
   const basisCents = (c: { avg_monthly_cents: number; budget_cents: number }) =>
     budgetMode ? c.budget_cents : c.avg_monthly_cents;
 
-  // In budget mode the whole picture is budget-driven: "spending" is the sum of
-  // your budgets and the deficit is income − budgets; cuts trim budget amounts.
-  // In realistic mode it's your actual recent spending.
-  const spendingCents = budgetMode ? (plan?.total_budget_cents ?? 0) : (plan?.avg_spending_cents ?? 0);
-  const leftoverCents = (plan?.avg_income_cents ?? 0) - spendingCents;
-
-  // In budget mode every candidate is shown — budgets are editable right in
-  // the list, so an unbudgeted category is one you can set a number on.
+  // Every budgeted category plus anything you actually spend on — editable in place.
   const shownCuts = useMemo(() => plan?.cut_candidates ?? [], [plan]);
 
   /** Change a category's budget from the planner; the whole plan recomputes. */
@@ -53,48 +76,28 @@ export default function Debts() {
     }
   };
 
-  // Where debt payments are counted from — exactly one source, never both:
-  //  "budget"   → your Debt Payments budget/spending (already inside the totals)
-  //  "minimums" → the minimum payments on the debts you've entered below; the
-  //               Debt Payments category is swapped out so it isn't counted twice.
-  const [debtSource, setDebtSourceState] = useState<"budget" | "minimums">(() =>
-    localStorage.getItem("finapp-debt-source") === "budget" ? "budget" : "minimums"
-  );
-  const setDebtSource = (v: "budget" | "minimums") => {
-    localStorage.setItem("finapp-debt-source", v);
-    setDebtSourceState(v);
-  };
-  const useMinimums = debtSource === "minimums";
-  const debtCatIds = useMemo(() => new Set(plan?.debt_category_ids ?? []), [plan]);
-
-  // Money freed by trimming categories (the debt category can't be "cut" when
-  // it's been swapped for your real minimums).
-  const cutSavingsCents = useMemo(
-    () =>
-      shownCuts.reduce(
-        (s, c) =>
-          useMinimums && debtCatIds.has(c.category_id)
-            ? s
-            : s + Math.round((basisCents(c) * (cuts.get(c.category_id) ?? 0)) / 100),
-        0
-      ),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cuts, cutBasis, shownCuts, useMinimums, debtCatIds]
-  );
   const extraIncomeCents = Math.max(0, Math.round(Number(extraIncome || 0) * 100));
-
-  const minPaymentsCents = plan?.min_payments_cents ?? 0;
-  const debtCatCents = budgetMode ? (plan?.debt_budget_cents ?? 0) : (plan?.debt_avg_cents ?? 0);
-
-  /**
-   * Money genuinely available for extra debt payments each month:
-   * leftover (income − spending/budgets, may be negative) + what-if income +
-   * category cuts, with debt payments counted from the chosen source. If the
-   * result is negative, cuts/income first close that gap. Never below zero.
-   */
-  const availableCents =
-    leftoverCents + extraIncomeCents + cutSavingsCents + (useMinimums ? debtCatCents - minPaymentsCents : 0);
-  const totalExtraCents = Math.max(0, availableCents);
+  const {
+    spendingCents,
+    leftoverCents,
+    cutSavingsCents,
+    minPaymentsCents,
+    debtCategoryCents: debtCatCents,
+    availableCents,
+    totalExtraCents
+  } = computeDebtPlan(
+    plan ?? {
+      avg_income_cents: 0,
+      avg_spending_cents: 0,
+      total_budget_cents: 0,
+      min_payments_cents: 0,
+      debt_category_ids: [],
+      debt_budget_cents: 0,
+      debt_avg_cents: 0,
+      cut_candidates: []
+    },
+    { basis: cutBasis, debtSource, cuts: Object.fromEntries(cuts), extraIncomeCents }
+  );
 
   // Baseline: minimum payments only — the "do nothing different" yardstick
   useEffect(() => {
@@ -128,14 +131,20 @@ export default function Debts() {
 
   const importFromAccounts = async () => {
     try {
-      const r = await api.post<{ created: string[]; skipped: number; note?: string }>(
+      const r = await api.post<{ created: string[]; linked: string[]; skipped: number; note?: string }>(
         "/api/debts/import-accounts"
       );
-      if (r.created.length === 0) {
-        toast("No credit or loan accounts with balances to import (already imported, or none synced).", "info");
+      if (r.created.length === 0 && r.linked.length === 0) {
+        toast("No new credit or loan accounts to import — they're already tracked here.", "info");
       } else {
-        toast(`Imported ${r.created.length} debt${r.created.length > 1 ? "s" : ""}: ${r.created.join(", ")}. ${r.note ?? ""}`, "good");
+        const parts = [
+          r.created.length && `Imported ${r.created.join(", ")}.`,
+          r.linked.length && `Linked ${r.linked.join(", ")} to their accounts — balances now update automatically.`,
+          r.note
+        ].filter(Boolean);
+        toast(parts.join(" "), "good");
         refetch();
+        refetchPlan();
       }
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), "bad");
@@ -203,6 +212,7 @@ export default function Debts() {
                     <div className="text-sm text-ink">{d.name}</div>
                     <div className="text-xs text-ink3">
                       {d.apr}% APR · min {money(d.min_payment_cents)}/mo
+                      {d.linked && <span title="Balance updates from this account"> · follows {d.account_name}</span>}
                     </div>
                   </div>
                   <span className="tnum text-sm font-semibold text-ink">{money(d.balance_cents)}</span>
@@ -737,7 +747,9 @@ function DebtModal({
   onSaved: () => void;
 }) {
   const { toast } = useToast();
+  const { data: accounts } = useApi<Account[]>("/api/accounts");
   const [name, setName] = useState(debt?.name ?? "");
+  const [accountId, setAccountId] = useState<string>(debt?.account_id ? String(debt.account_id) : "");
   const [balance, setBalance] = useState(debt ? String(debt.balance_cents / 100) : "");
   const [apr, setApr] = useState(debt ? String(debt.apr) : "");
   const [minPay, setMinPay] = useState(debt ? String(debt.min_payment_cents / 100) : "");
@@ -746,11 +758,14 @@ function DebtModal({
   const save = async () => {
     setBusy(true);
     try {
+      const linkedAcct = accounts?.find((a) => String(a.id) === accountId);
       const body = {
         name,
-        balance_cents: Math.round(Number(balance) * 100),
-        apr: Number(apr),
-        min_payment_cents: Math.round(Number(minPay) * 100)
+        account_id: linkedAcct ? linkedAcct.id : null,
+        // A linked debt reads its balance from the account; only send a typed one.
+        balance_cents: linkedAcct ? Math.abs(linkedAcct.balance_cents) : Math.round(Number(balance || 0) * 100),
+        apr: Number(apr || 0),
+        min_payment_cents: Math.round(Number(minPay || 0) * 100)
       };
       if (debt) await api.patch(`/api/debts/${debt.id}`, body);
       else await api.post("/api/debts", body);
@@ -779,10 +794,36 @@ function DebtModal({
           <span className="mb-1 block text-xs font-medium text-ink2">Name</span>
           <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Chase Visa" className="w-full" />
         </label>
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-ink2">Balance comes from</span>
+          <select
+            value={accountId}
+            onChange={(e) => setAccountId(e.target.value)}
+            className="field-skeu h-9 w-full rounded-lg border border-line bg-surface px-2.5 text-sm text-ink"
+          >
+            <option value="">I'll type it in</option>
+            {(accounts ?? [])
+              .filter((a) => a.type === "credit" || a.type === "loan" || a.balance_cents < 0 || String(a.id) === accountId)
+              .map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name} ({money(Math.abs(a.balance_cents))})
+                </option>
+              ))}
+          </select>
+          <span className="mt-0.5 block text-[11px] text-ink3">
+            Linked to an account, the balance updates on its own whenever the account does.
+          </span>
+        </label>
         <div className="grid grid-cols-3 gap-3">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-ink2">Balance ($)</span>
-            <Input value={balance} onChange={(e) => setBalance(e.target.value)} inputMode="decimal" className="w-full" />
+            <Input
+              value={accountId ? String(Math.abs(accounts?.find((a) => String(a.id) === accountId)?.balance_cents ?? 0) / 100) : balance}
+              onChange={(e) => setBalance(e.target.value)}
+              disabled={Boolean(accountId)}
+              inputMode="decimal"
+              className="w-full"
+            />
           </label>
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-ink2">APR (%)</span>

@@ -7,7 +7,8 @@ import {
   suggestBudgets,
   fiftyThirtyTwenty,
   emergencyFund,
-  fireStats
+  fireStats,
+  recurringMonthlyTotal
 } from "../services/insights.js";
 import { applyRules, runCategorization } from "../services/categorizer.js";
 import { generateInsights, DISCLAIMER } from "../services/advisor.js";
@@ -53,18 +54,7 @@ export function registerInsightRoutes(app: FastifyInstance): void {
 
   app.get("/api/insights/recurring", async (req) => {
     const items = detectRecurring(req.householdId!);
-    const monthlyTotal = items
-      .filter((r) => !r.ignored)
-      .reduce((sum, r) => {
-        const perMonth =
-          r.cadence === "weekly" ? r.avg_cents * 4.33 :
-          r.cadence === "biweekly" ? r.avg_cents * 2.17 :
-          r.cadence === "monthly" ? r.avg_cents :
-          r.cadence === "quarterly" ? r.avg_cents / 3 :
-          r.avg_cents / 12;
-        return sum + perMonth;
-      }, 0);
-    return { items, monthly_total_cents: Math.round(monthlyTotal) };
+    return { items, monthly_total_cents: recurringMonthlyTotal(items) };
   });
 
   /** Mark a detected recurring merchant as "not actually a bill" (or restore it). */

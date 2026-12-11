@@ -343,3 +343,18 @@ export const BENEFIT_FREQS: Array<{ value: Freq; label: string }> = [
   { value: "monthly", label: "per month" },
   { value: "annual", label: "per year" }
 ];
+
+/**
+ * Yearly pre-tax retirement contributions (401(k), 403(b)…) from a profile: the
+ * pre-tax deductions that do NOT skip Social Security/Medicare. They come out
+ * before take-home, so FIRE adds them back as savings.
+ */
+export function retirementContributionsAnnualCents(p: IncomeProfile): number {
+  let total = 0;
+  for (const job of p.jobs ?? []) {
+    for (const b of job.benefits ?? []) {
+      if (b.timing === "pre" && !b.ficaExempt) total += b.amountCents * FREQ_PER_YEAR[b.freq];
+    }
+  }
+  return Math.round(total);
+}

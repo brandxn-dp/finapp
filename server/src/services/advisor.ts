@@ -1,4 +1,4 @@
-import { db } from "../db.js";
+import { householdDebts } from "./debts.js";
 import { llmComplete, resolveLlmConfig } from "./llm.js";
 import {
   monthlyCashflow,
@@ -27,9 +27,7 @@ export async function generateInsights(hid: number): Promise<{ markdown: string;
   const recurring = detectRecurring(hid).slice(0, 15);
   const nowMonth = new Date().toISOString().slice(0, 7);
   const topCategories = spendingByCategory(nowMonth, hid).slice(0, 10);
-  const debts = db
-    .prepare("SELECT name, balance_cents, apr, min_payment_cents FROM debts WHERE household_id = ? ORDER BY apr DESC")
-    .all(hid) as Array<{ name: string; balance_cents: number; apr: number; min_payment_cents: number }>;
+  const debts = householdDebts(hid);
 
   const fmt = (c: number) => `$${(c / 100).toFixed(2)}`;
   const summary = [

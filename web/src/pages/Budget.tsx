@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, useApi } from "../lib/api";
-import type { BudgetItem, BudgetRow, BudgetSuggestion, Category, CategorySpend, Debt } from "../lib/api";
+import type { BudgetItem, BudgetRow, BudgetSuggestion, Category, CategorySpend, Debt, FutureBudgetRow } from "../lib/api";
 import { currentMonth, money, monthNameLong } from "../lib/format";
 import { useChartColors } from "../lib/theme";
 import { Button, Card, Empty, Icon, Input, Modal, PageHeader, Select, Spinner, useToast } from "../components/ui";
@@ -21,6 +21,13 @@ export default function Budget() {
   const { data: debts } = useApi<Debt[]>("/api/debts");
   const debtMinimums = (debts ?? []).filter((d) => d.balance_cents > 0).reduce((s, d) => s + d.min_payment_cents, 0);
   const [modal, setModal] = useState<"add" | BudgetRow | null>(null);
+  const [view, setViewState] = useState<"current" | "future">(() =>
+    localStorage.getItem("finapp-budget-view") === "future" ? "future" : "current"
+  );
+  const setView = (v: "current" | "future") => {
+    localStorage.setItem("finapp-budget-view", v);
+    setViewState(v);
+  };
   const { toast } = useToast();
 
   const spentBy = new Map((spend?.spending ?? []).map((s) => [s.category_id, s.total_cents]));
@@ -79,14 +86,42 @@ export default function Budget() {
     <div className="space-y-5">
       <PageHeader
         title="Budget"
-        sub={`${monthNameLong(month)} — budgets learned from your actual spending patterns`}
+        sub={
+          view === "future"
+            ? "Plan a future budget and see what your numbers would look like under it"
+            : `${monthNameLong(month)} — budgets learned from your actual spending patterns`
+        }
         action={
-          <Button size="sm" onClick={() => setModal("add")}>
-            <Icon name="plus" size={14} /> Add budget item
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex gap-0.5 rounded-lg bg-surface2 p-0.5 text-xs">
+              {(["current", "future"] as const).map((v) => (
+                <button
+                  key={v}
+                  onClick={() => setView(v)}
+                  className={`rounded-md px-2.5 py-1 ${view === v ? "bg-accent font-medium text-accent-fg" : "text-ink2 hover:bg-surface"}`}
+                >
+                  {v === "current" ? "Current budget" : "Future budget"}
+                </button>
+              ))}
+            </div>
+            {view === "current" && (
+              <Button size="sm" onClick={() => setModal("add")}>
+                <Icon name="plus" size={14} /> Add budget item
+              </Button>
+            )}
+          </div>
         }
       />
 
+      {view === "future" ? (
+        <FutureBudgetPlanner
+          budgets={budgets ?? []}
+          categories={categories ?? []}
+          spentBy={spentBy}
+          netMonthly={income?.net_monthly_cents ?? 0}
+        />
+      ) : (
+      <>
       <IncomeCard netMonthly={income?.net_monthly_cents ?? 0} budgeted={totalBudgeted} />
 
       <Card title="Monthly budgets">
@@ -185,6 +220,8 @@ export default function Budget() {
           </ul>
         )}
       </Card>
+      </>
+      )}
 
       {modal && (
         <BudgetItemModal
@@ -629,5 +666,255 @@ function BudgetItemModal({
         </div>
       </div>
     </Modal>
+  );
+}
+
+// ---------------- Future budget planner ----------------
+
+/**
+ * Side-by-side planner: your current budget next to a planned future one, per
+ * category, with what each leaves of your take-home. The Debt planner and FIRE
+ * can run on this plan by choosing "Future budget".
+ */
+function FutureBudgetPlanner({
+  budgets,
+  categories,
+  spentBy,
+  netMonthly
+}: {
+  budgets: BudgetRow[];
+  categories: Category[];
+  spentBy: Map<number | null, number>;
+  netMonthly: number;
+}) {
+  const { toast } = useToast();
+  const { data: future, refetch } = useApi<FutureBudgetRow[]>("/api/budgets/future");
+  const [adding, setAdding] = useState("");
+
+  const current = new Map(budgets.map((b) => [b.category_id, b.monthly_cents]));
+  const planned = new Map((future ?? []).map((f) => [f.category_id, f.monthly_cents]));
+  const expense = categories.filter((c) => c.kind === "expense");
+  const [extra, setExtra] = useState<number[]>([]);
+  const shown = expense
+    .filter((c) => current.has(c.id) || planned.has(c.id) || extra.includes(c.id))
+    .sort((a, b) => Math.max(current.get(b.id) ?? 0, planned.get(b.id) ?? 0) - Math.max(current.get(a.id) ?? 0, planned.get(a.id) ?? 0));
+  const addable = expense.filter((c) => !shown.some((x) => x.id === c.id));
+
+  const totalCurrent = budgets.reduce((s, b) => s + b.monthly_cents, 0);
+  const totalFuture = (future ?? []).reduce((s, f) => s + f.monthly_cents, 0);
+  const hasPlan = (future ?? []).length > 0;
+
+  const err = (e: unknown) => toast(e instanceof Error ? e.message : String(e), "bad");
+  const setFuture = async (categoryId: number, cents: number | null) => {
+    try {
+      if (cents === null) await api.del(`/api/budgets/future/${categoryId}`);
+      else await api.put("/api/budgets/future", { items: [{ category_id: categoryId, monthly_cents: cents }] });
+      refetch();
+    } catch (e) {
+      err(e);
+    }
+  };
+  const copyCurrent = async () => {
+    if (hasPlan && !window.confirm("Replace your future plan with a copy of your current budget?")) return;
+    try {
+      const r = await api.post<{ copied: number }>("/api/budgets/future/copy-current");
+      toast(`Copied ${r.copied} budget lines — now adjust them to your plan.`, "good");
+      refetch();
+    } catch (e) {
+      err(e);
+    }
+  };
+  const clearPlan = async () => {
+    if (!window.confirm("Clear your whole future budget plan?")) return;
+    try {
+      await api.del("/api/budgets/future");
+      setExtra([]);
+      refetch();
+    } catch (e) {
+      err(e);
+    }
+  };
+
+  const leftNow = netMonthly - totalCurrent;
+  const leftFuture = netMonthly - totalFuture;
+  const delta = totalFuture - totalCurrent;
+
+  return (
+    <>
+      <Card>
+        <div className="grid gap-3 text-center sm:grid-cols-4">
+          <Summary label="Take-home" value={money(netMonthly)} sub={netMonthly > 0 ? "per month" : "set it on the Income page"} />
+          <Summary label="Current budget" value={money(totalCurrent)} sub={`${money(leftNow)} left`} tone={leftNow >= 0 ? "good" : "bad"} />
+          <Summary label="Future budget" value={money(totalFuture)} sub={`${money(leftFuture)} left`} tone={leftFuture >= 0 ? "good" : "bad"} accent />
+          <Summary
+            label="Difference"
+            value={`${delta > 0 ? "+" : ""}${money(delta)}`}
+            sub={`${delta > 0 ? "+" : ""}${money(delta * 12)} a year`}
+            tone={delta <= 0 ? "good" : "bad"}
+          />
+        </div>
+        <p className="mt-3 text-xs text-ink3">
+          Want to see what this plan does to your debt-free date or FIRE timeline? Choose <strong>Future budget</strong>{" "}
+          on the <Link to="/debts" className="text-accent hover:underline">Debt Planner</Link> or{" "}
+          <Link to="/fire" className="text-accent hover:underline">FIRE</Link> page.
+        </p>
+      </Card>
+
+      <Card
+        title="Plan it out"
+        action={
+          <div className="flex gap-2">
+            <Button size="sm" variant="ghost" onClick={copyCurrent}>
+              <Icon name="refresh" size={14} /> Start from current budget
+            </Button>
+            {hasPlan && (
+              <Button size="sm" variant="danger" onClick={clearPlan}>
+                Clear
+              </Button>
+            )}
+          </div>
+        }
+      >
+        {shown.length === 0 ? (
+          <Empty
+            icon="target"
+            title="No future plan yet"
+            sub="Start from your current budget and change what you expect to change — a move, a paid-off car, a raise in rent — or add categories one by one below."
+          />
+        ) : (
+          <div className="-mx-2 overflow-x-auto">
+            <table className="w-full min-w-[560px] text-sm">
+              <thead>
+                <tr className="border-b border-line text-left text-xs uppercase tracking-wider text-ink3">
+                  <th className="px-2 py-2 font-medium">Category</th>
+                  <th className="px-2 py-2 text-right font-medium">Spent this month</th>
+                  <th className="px-2 py-2 text-right font-medium">Current</th>
+                  <th className="px-2 py-2 text-right font-medium">Future</th>
+                  <th className="px-2 py-2 text-right font-medium">Change</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {shown.map((c) => {
+                  const cur = current.get(c.id) ?? 0;
+                  const fut = planned.get(c.id);
+                  const diff = (fut ?? 0) - cur;
+                  return (
+                    <tr key={c.id}>
+                      <td className="px-2 py-2 text-ink">
+                        <span className="mr-1.5">{c.icon}</span>
+                        {c.name}
+                      </td>
+                      <td className="tnum px-2 py-2 text-right text-ink3">{money(spentBy.get(c.id) ?? 0)}</td>
+                      <td className="tnum px-2 py-2 text-right text-ink2">{current.has(c.id) ? money(cur) : "—"}</td>
+                      <td className="px-2 py-2 text-right">
+                        <FutureAmount cents={fut ?? null} onSave={(v) => setFuture(c.id, v)} />
+                      </td>
+                      <td className={`tnum px-2 py-2 text-right ${diff > 0 ? "text-bad" : diff < 0 ? "text-good" : "text-ink3"}`}>
+                        {fut === undefined ? "" : diff === 0 ? "same" : `${diff > 0 ? "+" : ""}${money(diff)}`}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+              <tfoot>
+                <tr className="border-t border-line font-medium">
+                  <td className="px-2 py-2 text-ink">Total</td>
+                  <td />
+                  <td className="tnum px-2 py-2 text-right text-ink">{money(totalCurrent)}</td>
+                  <td className="tnum px-2 py-2 text-right text-accent">{money(totalFuture)}</td>
+                  <td className={`tnum px-2 py-2 text-right ${delta > 0 ? "text-bad" : "text-good"}`}>
+                    {delta === 0 ? "" : `${delta > 0 ? "+" : ""}${money(delta)}`}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        )}
+        {addable.length > 0 && (
+          <div className="mt-3 flex items-center gap-2">
+            <Select value={adding} onChange={(e) => setAdding(e.target.value)} className="!h-8 !text-xs">
+              <option value="">Add a category to the plan…</option>
+              {addable.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.icon} {c.name}
+                </option>
+              ))}
+            </Select>
+            <Button
+              size="sm"
+              variant="subtle"
+              disabled={!adding}
+              onClick={() => {
+                setExtra((x) => [...x, Number(adding)]);
+                setAdding("");
+              }}
+            >
+              <Icon name="plus" size={14} /> Add
+            </Button>
+          </div>
+        )}
+        <p className="mt-2 text-[11px] text-ink3">
+          Future amounts are saved as you type and never change your current budget. Clear a box to take that
+          category out of the plan.
+        </p>
+      </Card>
+    </>
+  );
+}
+
+function Summary({
+  label,
+  value,
+  sub,
+  tone,
+  accent
+}: {
+  label: string;
+  value: string;
+  sub?: string;
+  tone?: "good" | "bad";
+  accent?: boolean;
+}) {
+  return (
+    <div className="rounded-lg border border-line bg-surface2/40 px-2 py-2">
+      <div className="smallcaps text-[11px] text-ink3">{label}</div>
+      <div className={`tnum font-display text-[20px] font-semibold ${accent ? "text-accent" : "text-ink"}`}>{value}</div>
+      {sub && <div className={`text-[11px] ${tone === "good" ? "text-good" : tone === "bad" ? "text-bad" : "text-ink3"}`}>{sub}</div>}
+    </div>
+  );
+}
+
+/** Dollar box for a future amount: saves on blur/Enter; empty removes it from the plan. */
+function FutureAmount({ cents, onSave }: { cents: number | null; onSave: (cents: number | null) => void }) {
+  const fmt = (v: number | null) => (v === null ? "" : String(v / 100));
+  const [text, setText] = useState(fmt(cents));
+  useEffect(() => setText(fmt(cents)), [cents]);
+  const commit = () => {
+    const clean = text.trim();
+    if (clean === "") {
+      if (cents !== null) onSave(null);
+      return;
+    }
+    const n = Math.max(0, Math.round((Number(clean) || 0) * 100));
+    if (n !== cents) onSave(n);
+  };
+  return (
+    <div className="relative ml-auto w-28">
+      <span className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-xs text-ink3">$</span>
+      <Input
+        value={text}
+        placeholder="—"
+        inputMode="decimal"
+        onChange={(e) => {
+          let v = e.target.value.replace(/[^0-9.]/g, "");
+          const dot = v.indexOf(".");
+          if (dot !== -1) v = v.slice(0, dot + 1) + v.slice(dot + 1).replace(/\./g, "");
+          setText(v);
+        }}
+        onBlur={commit}
+        onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
+        className="tnum !h-8 w-full pl-5 text-right !text-xs"
+      />
+    </div>
   );
 }

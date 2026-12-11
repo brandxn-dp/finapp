@@ -190,6 +190,48 @@ describe("debt planner", () => {
   });
 });
 
+describe("future budget", () => {
+  test("plan a future budget without touching the current one, and see it everywhere", async () => {
+    const { c, cat } = await newHousehold(srv.base, "future@test.dev");
+    const rent = cat("Rent & Mortgage");
+    const debt = cat("Debt Payments");
+    await c.put("/api/budgets", { items: [{ category_id: rent, monthly_cents: 200000 }, { category_id: debt, monthly_cents: 30000 }] });
+
+    const copied = await c.post("/api/budgets/future/copy-current");
+    assert.equal(copied.copied, 2);
+    await c.put("/api/budgets/future", {
+      items: [
+        { category_id: rent, monthly_cents: 160000 }, // moving somewhere cheaper
+        { category_id: cat("Childcare & Education"), monthly_cents: 50000 } // new expense, no current budget
+      ]
+    });
+    await c.del(`/api/budgets/future/${debt}`); // debt paid off in the future
+
+    const future = await c.get("/api/budgets/future");
+    assert.equal(future.length, 2);
+    assert.equal((await c.get("/api/budgets")).find((b) => b.category_id === rent).monthly_cents, 200000, "current untouched");
+
+    const plan = await c.get("/api/debts/plan");
+    assert.equal(plan.total_budget_cents, 230000);
+    assert.equal(plan.future_total_cents, 210000);
+    assert.equal(plan.future_debt_cents, 0);
+    const childcare = plan.cut_candidates.find((x) => x.category_id === cat("Childcare & Education"));
+    assert.ok(childcare, "future-only categories appear in the planner");
+    assert.equal(childcare.future_cents, 50000);
+    assert.equal(childcare.budget_cents, 0);
+    assert.equal(sum(plan.cut_candidates, (x) => x.future_cents), plan.future_total_cents);
+    assert.equal((await c.get("/api/insights/fire")).future_budget_cents, 210000);
+
+    // Someone else can't write into this household's plan.
+    const other = await newHousehold(srv.base, "future-other@test.dev");
+    assert.equal((await other.c.put("/api/budgets/future", { items: [{ category_id: rent, monthly_cents: 1 }] })).saved, 0);
+
+    await c.del("/api/budgets/future");
+    assert.equal((await c.get("/api/budgets/future")).length, 0);
+    assert.equal((await c.get("/api/budgets")).length, 2, "clearing the plan keeps the current budget");
+  });
+});
+
 describe("one income everywhere", () => {
   test("take-home from the Income page drives Debt, FIRE and 50/30/20 alike", async () => {
     const { c, cat } = await newHousehold(srv.base, "income@test.dev");

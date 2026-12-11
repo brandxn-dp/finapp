@@ -159,6 +159,7 @@ export interface CutCandidate {
   grp: string;
   avg_monthly_cents: number;
   budget_cents: number;
+  future_cents: number;
 }
 
 export interface PayoffPlan {
@@ -174,6 +175,8 @@ export interface PayoffPlan {
   debt_category_ids: number[];
   debt_budget_cents: number;
   debt_avg_cents: number;
+  future_total_cents: number;
+  future_debt_cents: number;
 }
 
 export interface BudgetSuggestion {
@@ -220,6 +223,7 @@ export interface FireStats {
   };
   net_worth_cents: number;
   total_budget_cents: number;
+  future_budget_cents: number;
   income_source: "take-home" | "transactions";
 }
 
@@ -313,3 +317,19 @@ export interface Rule {
   category_name: string;
   category_icon: string;
 }
+
+export interface FutureBudgetRow {
+  category_id: number;
+  monthly_cents: number;
+  name: string;
+  grp: string;
+  icon: string;
+}
+
+/** Which spending number a plan uses: what you actually spent, your budget, or your planned future budget. */
+export type SpendBasis = "actual" | "budget" | "future";
+export const SPEND_BASIS_LABEL: Record<SpendBasis, string> = {
+  actual: "Current spending",
+  budget: "Planned budget",
+  future: "Future budget"
+};

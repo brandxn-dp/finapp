@@ -376,6 +376,7 @@ export interface CutCandidate {
   grp: string;
   avg_monthly_cents: number; // realistic — average of recent actual spending
   budget_cents: number; // this category's monthly budget, or 0 if none set
+  future_cents: number; // this category's planned future budget, or 0 if none set
 }
 
 export interface PayoffAssessment {
@@ -393,6 +394,8 @@ export interface PayoffAssessment {
   debt_category_ids: number[];
   debt_budget_cents: number; // monthly budget on debt categories
   debt_avg_cents: number; // average actual monthly spend on debt categories
+  future_total_cents: number; // sum of the planned future budget
+  future_debt_cents: number; // planned future budget on debt categories
 }
 
 /** Monthly total of your expense-category budgets (what "Budgeted" means everywhere). */
@@ -402,6 +405,19 @@ export function expenseBudgetTotal(hid: number): number {
       .prepare(
         `SELECT COALESCE(SUM(b.monthly_cents), 0) AS total FROM budgets b
          JOIN categories c ON c.id = b.category_id
+         WHERE c.household_id = ? AND c.kind = 'expense'`
+      )
+      .get(hid) as { total: number }
+  ).total;
+}
+
+/** Monthly total of your planned future budget (expense categories). */
+export function futureBudgetTotal(hid: number): number {
+  return (
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(f.monthly_cents), 0) AS total FROM future_budgets f
+         JOIN categories c ON c.id = f.category_id
          WHERE c.household_id = ? AND c.kind = 'expense'`
       )
       .get(hid) as { total: number }
@@ -444,9 +460,11 @@ function cutCandidates(hid: number, covered: string[]): CutCandidate[] {
     .prepare(
       `SELECT c.id AS category_id, c.name, c.icon, c.grp,
               CAST(COALESCE(s.total, 0) / ${n}.0 AS INTEGER) AS avg_monthly_cents,
-              COALESCE(b.monthly_cents, 0) AS budget_cents
+              COALESCE(b.monthly_cents, 0) AS budget_cents,
+              COALESCE(f.monthly_cents, 0) AS future_cents
        FROM categories c
        LEFT JOIN budgets b ON b.category_id = c.id
+       LEFT JOIN future_budgets f ON f.category_id = c.id
        LEFT JOIN (
          SELECT t.category_id, SUM(-t.amount_cents) AS total
          FROM transactions t
@@ -454,8 +472,8 @@ function cutCandidates(hid: number, covered: string[]): CutCandidate[] {
          GROUP BY t.category_id
        ) s ON s.category_id = c.id
        WHERE c.household_id = ? AND c.kind = 'expense'
-         AND (b.category_id IS NOT NULL OR COALESCE(s.total, 0) / ${n}.0 >= 1000)
-       ORDER BY MAX(COALESCE(b.monthly_cents, 0), COALESCE(s.total, 0) / ${n}.0) DESC, c.name`
+         AND (b.category_id IS NOT NULL OR f.category_id IS NOT NULL OR COALESCE(s.total, 0) / ${n}.0 >= 1000)
+       ORDER BY MAX(COALESCE(b.monthly_cents, 0), COALESCE(f.monthly_cents, 0), COALESCE(s.total, 0) / ${n}.0) DESC, c.name`
     )
     .all(...covered, hid) as CutCandidate[];
 }
@@ -486,6 +504,12 @@ export function payoffAssessment(hid: number): PayoffAssessment {
         .prepare(`SELECT COALESCE(SUM(monthly_cents), 0) AS total FROM budgets WHERE category_id IN (${debtCatIds.join(",")})`)
         .get() as { total: number }).total
     : 0;
+  const futureTotal = futureBudgetTotal(hid);
+  const futureDebt = debtCatIds.length
+    ? (db
+        .prepare(`SELECT COALESCE(SUM(monthly_cents), 0) AS total FROM future_budgets WHERE category_id IN (${debtCatIds.join(",")})`)
+        .get() as { total: number }).total
+    : 0;
   const empty: PayoffAssessment = {
     data_ok: netMonthly != null,
     months_sampled: 0,
@@ -498,7 +522,9 @@ export function payoffAssessment(hid: number): PayoffAssessment {
     recurring_wants_cents: 0,
     debt_category_ids: debtCatIds,
     debt_budget_cents: debtBudget,
-    debt_avg_cents: 0
+    debt_avg_cents: 0,
+    future_total_cents: futureTotal,
+    future_debt_cents: futureDebt
   };
   if (covered.length === 0) return empty;
 
@@ -547,7 +573,9 @@ export function payoffAssessment(hid: number): PayoffAssessment {
     recurring_wants_cents: recurringWants,
     debt_category_ids: debtCatIds,
     debt_budget_cents: debtBudget,
-    debt_avg_cents: debtAvg
+    debt_avg_cents: debtAvg,
+    future_total_cents: futureTotal,
+    future_debt_cents: futureDebt
   };
 }
 
@@ -608,6 +636,8 @@ export interface FireStats {
   net_worth_cents: number;
   /** Monthly total of your expense budgets — an alternative to actual spending. */
   total_budget_cents: number;
+  /** Monthly total of your planned future budget. */
+  future_budget_cents: number;
   /** Where avg_income_cents came from: your Income page take-home, or categorized deposits. */
   income_source: "take-home" | "transactions";
 }
@@ -667,6 +697,7 @@ export function fireStats(hid: number): FireStats {
     balances,
     net_worth_cents: netWorth,
     total_budget_cents: totalBudget,
+    future_budget_cents: futureBudgetTotal(hid),
     income_source: netMonthly != null ? "take-home" : "transactions"
   };
 }

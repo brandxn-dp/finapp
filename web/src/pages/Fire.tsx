@@ -14,7 +14,8 @@ import {
   YAxis
 } from "recharts";
 import { useApi } from "../lib/api";
-import type { FireStats } from "../lib/api";
+import type { FireStats, SpendBasis } from "../lib/api";
+import { SPEND_BASIS_LABEL } from "../lib/api";
 import { retirementContributionsAnnualCents, type IncomeProfile } from "../lib/tax";
 import { moneyCompact, moneyWhole } from "../lib/format";
 import { useChartColors } from "../lib/theme";
@@ -126,17 +127,24 @@ export default function Fire() {
   //    page — they never reach take-home, but they ARE savings.
   const { data: incomeData } = useApi<{ profile: IncomeProfile | null }>("/api/income");
   const retirementAnnual = incomeData?.profile ? retirementContributionsAnnualCents(incomeData.profile) : 0;
-  const [spendSource, setSpendSourceState] = useState<"actual" | "budget">(
-    () => (localStorage.getItem("finapp-fire-spend") === "budget" ? "budget" : "actual")
-  );
-  const setSpendSource = (v: "actual" | "budget") => {
+  const [spendSource, setSpendSourceState] = useState<SpendBasis>(() => {
+    const v = localStorage.getItem("finapp-fire-spend");
+    return v === "budget" || v === "future" ? v : "actual";
+  });
+  const setSpendSource = (v: SpendBasis) => {
     localStorage.setItem("finapp-fire-spend", v);
     setSpendSourceState(v);
   };
 
   const defaults = useMemo(() => {
     const inc = (data?.avg_income_cents ?? 0) * 12;
-    const exp = (spendSource === "budget" ? (data?.total_budget_cents ?? 0) : (data?.avg_spending_cents ?? 0)) * 12;
+    const monthly =
+      spendSource === "budget"
+        ? data?.total_budget_cents
+        : spendSource === "future"
+          ? data?.future_budget_cents
+          : data?.avg_spending_cents;
+    const exp = (monthly ?? 0) * 12;
     const b = data?.balances;
     const nest = b ? b.savings + b.investment + b.retirement + b.cash : 0;
     return { inc, exp, nest };
@@ -251,13 +259,13 @@ export default function Fire() {
         title="Step 1 · Your money each year"
         action={
           <div className="flex gap-0.5 rounded-lg bg-surface2 p-0.5 text-xs" title="Which spending number to plan with">
-            {(["actual", "budget"] as const).map((v) => (
+            {(["actual", "budget", "future"] as const).map((v) => (
               <button
                 key={v}
                 onClick={() => setSpendSource(v)}
                 className={`rounded-md px-2 py-1 ${spendSource === v ? "bg-accent font-medium text-accent-fg" : "text-ink2 hover:bg-surface"}`}
               >
-                {v === "actual" ? "Actual spending" : "My budget"}
+                {SPEND_BASIS_LABEL[v]}
               </button>
             ))}
           </div>
@@ -284,7 +292,7 @@ export default function Fire() {
           <Fact
             label="You spend"
             value={moneyWhole(expensesCents)}
-            sub={`${perMo(expensesCents)}/mo · ${spendSource === "budget" ? "your budget" : "actual"}`}
+            sub={`${perMo(expensesCents)}/mo · ${SPEND_BASIS_LABEL[spendSource].toLowerCase()}`}
           />
           <Fact
             label="You can save"

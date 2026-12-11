@@ -540,6 +540,73 @@ export function registerCoreRoutes(app: FastifyInstance): void {
     return { ok: true };
   });
 
+  // ----- Future (planned) budget -----
+  // A second set of budget amounts for "what if I budgeted like this?". Flat,
+  // one amount per category; doesn't touch the current budget.
+  app.get("/api/budgets/future", async (req) => {
+    return db
+      .prepare(
+        `SELECT f.category_id, f.monthly_cents, c.name, c.grp, c.icon
+         FROM future_budgets f JOIN categories c ON c.id = f.category_id
+         WHERE c.household_id = ? ORDER BY f.monthly_cents DESC`
+      )
+      .all(req.householdId!);
+  });
+
+  app.put("/api/budgets/future", async (req, reply) => {
+    const hid = req.householdId!;
+    const b = req.body as { items?: Array<{ category_id: number; monthly_cents: number }> };
+    if (!Array.isArray(b?.items)) return reply.code(400).send({ error: "items array is required." });
+    const upsert = db.prepare(
+      `INSERT INTO future_budgets (category_id, monthly_cents, household_id) VALUES (?, ?, ?)
+       ON CONFLICT(category_id) DO UPDATE SET monthly_cents = excluded.monthly_cents`
+    );
+    let saved = 0;
+    const run = db.transaction(() => {
+      for (const item of b.items!) {
+        if (!Number.isFinite(item?.category_id) || !Number.isFinite(item?.monthly_cents)) continue;
+        if (!ownsCategory(item.category_id, hid)) continue;
+        upsert.run(item.category_id, Math.max(0, Math.round(item.monthly_cents)), hid);
+        saved++;
+      }
+    });
+    run();
+    return { ok: true, saved };
+  });
+
+  app.delete("/api/budgets/future/:categoryId", async (req, reply) => {
+    const hid = req.householdId!;
+    const id = Number((req.params as { categoryId: string }).categoryId);
+    if (!ownsCategory(id, hid)) return reply.code(404).send({ error: "No such category." });
+    db.prepare("DELETE FROM future_budgets WHERE category_id = ?").run(id);
+    return { ok: true };
+  });
+
+  /** Start (or restart) the future plan from your current budget. */
+  app.post("/api/budgets/future/copy-current", async (req) => {
+    const hid = req.householdId!;
+    const run = db.transaction(() => {
+      db.prepare(
+        "DELETE FROM future_budgets WHERE category_id IN (SELECT id FROM categories WHERE household_id = ?)"
+      ).run(hid);
+      return db
+        .prepare(
+          `INSERT INTO future_budgets (category_id, monthly_cents, household_id)
+           SELECT b.category_id, b.monthly_cents, ? FROM budgets b
+           JOIN categories c ON c.id = b.category_id WHERE c.household_id = ?`
+        )
+        .run(hid, hid).changes;
+    });
+    return { ok: true, copied: run() };
+  });
+
+  app.delete("/api/budgets/future", async (req) => {
+    db.prepare(
+      "DELETE FROM future_budgets WHERE category_id IN (SELECT id FROM categories WHERE household_id = ?)"
+    ).run(req.householdId!);
+    return { ok: true };
+  });
+
   // ----- App status / settings -----
   // AI/provider settings are server-global; include_credit is per-household.
   const settingsPayload = (hid: number) => {

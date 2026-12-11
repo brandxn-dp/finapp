@@ -87,6 +87,14 @@ CREATE TABLE IF NOT EXISTS budget_items (
 );
 CREATE INDEX IF NOT EXISTS idx_budget_items_cat ON budget_items(category_id);
 
+-- A planned future budget: one amount per category, kept apart from the
+-- current budget so you can see what your numbers would look like under it.
+CREATE TABLE IF NOT EXISTS future_budgets (
+  category_id   INTEGER PRIMARY KEY REFERENCES categories(id) ON DELETE CASCADE,
+  monthly_cents INTEGER NOT NULL,
+  household_id  INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS recurring_overrides (
   payee_norm TEXT PRIMARY KEY,
   status     TEXT NOT NULL DEFAULT 'ignored',  -- 'ignored' = user says this is not a real bill/subscription
@@ -462,6 +470,7 @@ const HOUSEHOLD_OWNED = [
   "categories",
   "budgets",
   "budget_items",
+  "future_budgets",
   "debts",
   "rules",
   "merchant_cache",

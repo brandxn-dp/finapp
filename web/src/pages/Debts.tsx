@@ -9,7 +9,8 @@ import {
   YAxis
 } from "recharts";
 import { api, useApi } from "../lib/api";
-import type { Account, Debt, PayoffPlan, PayoffResult, Simulation } from "../lib/api";
+import type { Account, Debt, PayoffPlan, PayoffResult, Simulation, SpendBasis } from "../lib/api";
+import { SPEND_BASIS_LABEL } from "../lib/api";
 import { money, moneyCompact, monthName } from "../lib/format";
 import { useChartColors } from "../lib/theme";
 import { Button, Card, Empty, Icon, Input, Modal, PageHeader, Spinner, useToast } from "../components/ui";
@@ -25,7 +26,7 @@ export default function Debts() {
       return JSON.parse(localStorage.getItem("finapp-debt-plan") || "{}") as {
         extraIncome?: string;
         cuts?: Record<number, number>;
-        basis?: "realistic" | "budget";
+        basis?: "realistic" | "actual" | "budget" | "future";
         debtSource?: "budget" | "minimums";
       };
     } catch {
@@ -38,7 +39,9 @@ export default function Debts() {
     () => new Map(Object.entries(saved.cuts ?? {}).map(([k, v]) => [Number(k), v]))
   );
   /** Which number the cut % applies to: realistic (actual avg spend) or the budget. */
-  const [cutBasis, setCutBasis] = useState<"realistic" | "budget">(saved.basis ?? "realistic");
+  const [cutBasis, setCutBasis] = useState<SpendBasis>(
+    saved.basis === "budget" || saved.basis === "future" ? saved.basis : "actual"
+  );
   // Where debt payments are counted from — exactly one source, never both:
   //  "budget"   → your Debt Payments budget/spending (already inside the totals)
   //  "minimums" → the minimum payments on the debts you've entered below; the
@@ -59,17 +62,18 @@ export default function Debts() {
   const [editing, setEditing] = useState<Debt | "new" | null>(null);
   const { toast } = useToast();
 
-  const budgetMode = cutBasis === "budget";
-  const basisCents = (c: { avg_monthly_cents: number; budget_cents: number }) =>
-    budgetMode ? c.budget_cents : c.avg_monthly_cents;
+  const basisCents = (c: { avg_monthly_cents: number; budget_cents: number; future_cents: number }) =>
+    cutBasis === "budget" ? c.budget_cents : cutBasis === "future" ? c.future_cents : c.avg_monthly_cents;
 
   // Every budgeted category plus anything you actually spend on — editable in place.
   const shownCuts = useMemo(() => plan?.cut_candidates ?? [], [plan]);
 
-  /** Change a category's budget from the planner; the whole plan recomputes. */
+  /** Change a category's current or future budget from the planner; the whole plan recomputes. */
   const editBudget = async (categoryId: number, cents: number) => {
     try {
-      await api.put("/api/budgets", { items: [{ category_id: categoryId, monthly_cents: cents }] });
+      await api.put(cutBasis === "future" ? "/api/budgets/future" : "/api/budgets", {
+        items: [{ category_id: categoryId, monthly_cents: cents }]
+      });
       refetchPlan();
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), "bad");
@@ -94,6 +98,8 @@ export default function Debts() {
       debt_category_ids: [],
       debt_budget_cents: 0,
       debt_avg_cents: 0,
+      future_total_cents: 0,
+      future_debt_cents: 0,
       cut_candidates: []
     },
     { basis: cutBasis, debtSource, cuts: Object.fromEntries(cuts), extraIncomeCents }
@@ -343,9 +349,9 @@ function PlanCard({
   setExtraIncome: (v: string) => void;
   cuts: Map<number, number>;
   setCuts: (m: Map<number, number>) => void;
-  cutBasis: "realistic" | "budget";
-  setCutBasis: (b: "realistic" | "budget") => void;
-  basisCents: (c: { avg_monthly_cents: number; budget_cents: number }) => number;
+  cutBasis: SpendBasis;
+  setCutBasis: (b: SpendBasis) => void;
+  basisCents: (c: { avg_monthly_cents: number; budget_cents: number; future_cents: number }) => number;
   shownCuts: PayoffPlan["cut_candidates"];
   onBudgetEdit: (categoryId: number, cents: number) => void;
   spendingCents: number;
@@ -380,8 +386,12 @@ function PlanCard({
     );
   }
 
-  const budgetMode = cutBasis === "budget";
-  const hasBudgets = plan.cut_candidates.some((c) => c.budget_cents > 0) || plan.total_budget_cents > 0;
+  const budgetMode = cutBasis !== "actual"; // current or future budget
+  const hasBudgets =
+    plan.cut_candidates.some((c) => c.budget_cents > 0 || c.future_cents > 0) ||
+    plan.total_budget_cents > 0 ||
+    plan.future_total_cents > 0;
+  const budgetWord = cutBasis === "future" ? "future budget" : "budget";
   const leftoverTone = leftoverCents >= 0 ? "text-good" : "text-bad";
   const deficit = leftoverCents < 0;
   const setCut = (id: number, pct: number) => {
@@ -400,7 +410,9 @@ function PlanCard({
           <div className="tnum font-display text-lg font-semibold text-ink">{money(plan.avg_income_cents)}</div>
         </div>
         <div>
-          <div className="smallcaps text-[11px] text-ink3">{budgetMode ? "Budgeted / mo" : "Spending / mo"}</div>
+          <div className="smallcaps text-[11px] text-ink3">
+            {cutBasis === "future" ? "Future budget / mo" : budgetMode ? "Budgeted / mo" : "Spending / mo"}
+          </div>
           <div className="tnum font-display text-lg font-semibold text-ink">{money(spendingCents)}</div>
         </div>
         <div>
@@ -412,7 +424,7 @@ function PlanCard({
         Income is your average over the last {plan.months_sampled} month{plan.months_sampled > 1 ? "s" : ""} (Salary/Other
         Income only; transfers invisible).{" "}
         {budgetMode
-          ? "Spending here is the total of your budgets — the plan below assumes you stick to them."
+          ? `Spending here is the total of your ${budgetWord} — the plan below assumes you stick to it.`
           : "Spending is your actual recent average."}
         {deficit && " You're set to spend more than you earn — cuts and extra income first close that gap before any goes to debt."}
       </p>
@@ -423,20 +435,15 @@ function PlanCard({
           <div className="smallcaps text-[12px] font-medium text-ink2">Find money to attack debt</div>
           {hasBudgets && (
             <div className="flex items-center gap-1 rounded-lg bg-surface2 p-0.5 text-xs">
-              <button
-                className={`rounded-md px-2 py-0.5 ${cutBasis === "realistic" ? "bg-accent text-accent-fg" : "text-ink2"}`}
-                onClick={() => setCutBasis("realistic")}
-                title="Base the whole plan on what you actually spent recently"
-              >
-                Realistic
-              </button>
-              <button
-                className={`rounded-md px-2 py-0.5 ${cutBasis === "budget" ? "bg-accent text-accent-fg" : "text-ink2"}`}
-                onClick={() => setCutBasis("budget")}
-                title="Base the whole plan on your set budgets"
-              >
-                Budget
-              </button>
+              {(["actual", "budget", "future"] as const).map((v) => (
+                <button
+                  key={v}
+                  className={`rounded-md px-2 py-0.5 ${cutBasis === v ? "bg-accent text-accent-fg" : "text-ink2"}`}
+                  onClick={() => setCutBasis(v)}
+                >
+                  {SPEND_BASIS_LABEL[v]}
+                </button>
+              ))}
             </div>
           )}
         </div>
@@ -464,7 +471,7 @@ function PlanCard({
                         {c.icon} {c.name}
                         {usingBudget ? (
                           <BudgetAmountEditor
-                            cents={c.budget_cents}
+                            cents={cutBasis === "future" ? c.future_cents : c.budget_cents}
                             onSave={(v) => onBudgetEdit(c.category_id, v)}
                           />
                         ) : (
@@ -496,8 +503,8 @@ function PlanCard({
           </div>
         ) : budgetMode ? (
           <p className="text-xs text-ink3">
-            No budgets set yet — switch to <span className="font-medium text-ink2">Realistic</span> above, or set
-            budgets on the Budget tab to trim against them here.
+            No {budgetWord} set yet — switch to <span className="font-medium text-ink2">Current spending</span> above,
+            or set one on the Budget tab to trim against it here.
           </p>
         ) : null}
 
@@ -524,7 +531,7 @@ function PlanCard({
                 onClick={() => setDebtSource("budget")}
                 title="Use your Debt Payments budget category"
               >
-                {budgetMode ? "Budgeted" : "Actual"} {money(debtCatCents)}
+                {cutBasis === "future" ? "Future budget" : budgetMode ? "Budgeted" : "Actual"} {money(debtCatCents)}
               </button>
               <button
                 className={`rounded-md px-2 py-0.5 ${debtSource === "minimums" ? "bg-accent text-accent-fg" : "text-ink2"}`}
@@ -535,11 +542,11 @@ function PlanCard({
               </button>
             </div>
           </div>
-          <Row label={budgetMode ? "Leftover after budgets" : "Current leftover"} cents={leftoverCents} tone={deficit ? "bad" : undefined} />
+          <Row label={budgetMode ? `Leftover after ${budgetWord}` : "Current leftover"} cents={leftoverCents} tone={deficit ? "bad" : undefined} />
           {cutSavingsCents > 0 && <Row label="Freed by cuts" cents={cutSavingsCents} sign />}
           {extraIncomeCents > 0 && <Row label="Extra income" cents={extraIncomeCents} sign />}
           {debtSource === "minimums" && debtCatCents > 0 && (
-            <Row label={`Swap out Debt Payments ${budgetMode ? "budget" : "spending"}`} cents={debtCatCents} sign />
+            <Row label={`Swap out Debt Payments ${budgetMode ? budgetWord : "spending"}`} cents={debtCatCents} sign />
           )}
           {debtSource === "minimums" && minPaymentsCents > 0 && (
             <Row label="Minimum debt payments (from your debts)" cents={-minPaymentsCents} tone="bad" />

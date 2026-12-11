@@ -125,10 +125,12 @@ const plan = (over: Partial<PlanNumbers> = {}): PlanNumbers => ({
   debt_category_ids: [9],
   debt_budget_cents: 33666,
   debt_avg_cents: 30000,
+  future_total_cents: 380000,
+  future_debt_cents: 20000,
   cut_candidates: [
-    { category_id: 3, avg_monthly_cents: 225000, budget_cents: 225000 },
-    { category_id: 9, avg_monthly_cents: 30000, budget_cents: 33666 },
-    { category_id: 11, avg_monthly_cents: 20000, budget_cents: 15000 }
+    { category_id: 3, avg_monthly_cents: 225000, budget_cents: 225000, future_cents: 180000 },
+    { category_id: 9, avg_monthly_cents: 30000, budget_cents: 33666, future_cents: 20000 },
+    { category_id: 11, avg_monthly_cents: 20000, budget_cents: 15000, future_cents: 0 }
   ],
   ...over
 });
@@ -168,8 +170,8 @@ test("cut percentages are clamped to 0–100", () => {
   assert.equal(r.cutSavingsCents, 15000);
 });
 
-test("realistic basis uses actual spending and actual debt payments", () => {
-  const r = computeDebtPlan(plan(), { ...choices, basis: "realistic", debtSource: "minimums" });
+test("actual-spending basis uses actual spending and actual debt payments", () => {
+  const r = computeDebtPlan(plan(), { ...choices, basis: "actual", debtSource: "minimums" });
   assert.equal(r.spendingCents, 380000);
   assert.equal(r.debtCategoryCents, 30000);
   assert.equal(r.availableCents, 401621 - 380000 + 30000 - 43666);
@@ -178,4 +180,14 @@ test("realistic basis uses actual spending and actual debt payments", () => {
 test("negative what-if income is ignored", () => {
   const r = computeDebtPlan(plan(), { ...choices, extraIncomeCents: -50000 });
   assert.equal(r.availableCents, -61533);
+});
+
+test("future budget basis runs the plan on the planned amounts", () => {
+  const r = computeDebtPlan(plan(), { ...choices, basis: "future", cuts: { 3: 10 } });
+  assert.equal(r.spendingCents, 380000);
+  assert.equal(r.leftoverCents, 401621 - 380000);
+  assert.equal(r.cutSavingsCents, 18000); // 10% of the FUTURE rent amount
+  const m = computeDebtPlan(plan(), { ...choices, basis: "future", debtSource: "minimums" });
+  assert.equal(m.debtCategoryCents, 20000);
+  assert.equal(m.availableCents, 401621 - 380000 + 20000 - 43666);
 });
